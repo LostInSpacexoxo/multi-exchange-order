@@ -3,3 +3,5 @@ dist/
 .test-build/
 *.tgz
 multi-exchange-orders.json
+multi-exchange-orders.json.lock
+multi-exchange-orders.json.*.tmp

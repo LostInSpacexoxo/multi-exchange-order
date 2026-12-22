@@ -169,6 +169,7 @@ export interface OrderLeg {
   type: MultiExchangeOrder['type'];
   qty?: string;
   price?: string;
+  referencePrice?: string;
   notionalUsd?: string;
   sdkMethod?: string;
   status: 'preview' | 'error' | 'blocked' | 'submitted' | 'unconfirmed';

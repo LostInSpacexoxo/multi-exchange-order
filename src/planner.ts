@@ -30,7 +30,7 @@ export function splitQuantity(qty: Numeric, venues: readonly ExchangeId[], mode:
   ]));
 }
 
-function validate(request: MultiExchangeOrder) {
+export function validateRequest(request: MultiExchangeOrder) {
   const { price, offsetBps, type, tif, timeoutMs = 12000 } = request;
   if (!['buy', 'sell'].includes(request.side) || !['limit', 'market'].includes(type)) throw new OrderError('Invalid side or type');
   if (type === 'limit' && (price === undefined) === (offsetBps === undefined))
@@ -62,7 +62,7 @@ export function clientId(exchange: ExchangeId, market: MultiExchangeOrder['marke
 }
 
 export async function prepare(request: MultiExchangeOrder): Promise<PreparedLeg[]> {
-  const { timeoutMs, symbol } = validate(request);
+  const { timeoutMs, symbol } = validateRequest(request);
   const parts = splitQuantity(request.qty, request.exchanges, request.split, request.weights);
   return Promise.all(request.exchanges.map(async (exchange): Promise<PreparedLeg> => {
     const { market, side, type } = request;
@@ -86,6 +86,7 @@ export async function prepare(request: MultiExchangeOrder): Promise<PreparedLeg[
       }, rules, reference);
       const mapped = mapOrderToSdkPayload(order, { referencePrice: reference, contractSize: rules.contractSize });
       leg.qty = String(order.quantity);
+      if (type === 'market') leg.referencePrice = reference;
       if (order.price !== undefined) leg.price = String(order.price);
       leg.notionalUsd = new D(order.quantity).mul(order.price ?? reference).toFixed();
       leg.sdkMethod = mapped.clientClass + '.' + mapped.method;

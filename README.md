@@ -1,6 +1,20 @@
 # multi-exchange-order
 
-Install from GitHub with Node.js 20 or newer.
+Install from npm with Node.js 20 or newer:
+
+```sh
+npm install multi-exchange-order
+npx multi-exchange-order --help
+```
+
+Or install globally:
+
+```sh
+npm install -g multi-exchange-order
+multi-exchange-order --help
+```
+
+Or build from GitHub:
 
 ```sh
 git clone https://github.com/LostInSpacexoxo/multi-exchange-order.git

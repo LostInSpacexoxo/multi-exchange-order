@@ -1,4 +1,5 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { Coinbase, HtxSpot } from './clients.js';
 import { diagnostic, OrderError, within } from './errors.js';
 import { fetchInstrumentRules, fetchTopOfBook } from './market-data.js';
 import { mapOrderToSdkPayload } from './mappers.js';
@@ -15,7 +16,7 @@ export function checkVenues(venues: readonly ExchangeId[]): void {
   venues.forEach(checkExchange);
 }
 
-export function splitQuantity(qty: Numeric, venues: readonly ExchangeId[], mode: SplitMode = 'equal', weights?: Weights): Weights {
+export function splitQuantity(qty: Numeric, venues: readonly ExchangeId[], mode: SplitMode = 'equal', weights?: Weights): Partial<Record<ExchangeId, string>> {
   checkVenues(venues);
   const total = positive(qty, 'qty');
   if (!['equal', 'per-exchange', 'weights'].includes(mode)) throw new OrderError('Invalid split mode');
@@ -26,7 +27,7 @@ export function splitQuantity(qty: Numeric, venues: readonly ExchangeId[], mode:
   const parts = venues.map(v => mode === 'weights' ? positive(weights![v], 'weight') : new D(1));
   const sum = parts.reduce((a, b) => a.plus(b));
   return Object.fromEntries(venues.map((v, i) => [
-    v, (mode === 'per-exchange' ? total : total.mul(parts[i]!).div(sum)).toFixed(),
+    v, (mode === 'per-exchange' ? total : total.mul(parts[i]!).div(sum).toSignificantDigits(128)).toFixed(),
   ]));
 }
 
@@ -55,6 +56,9 @@ export interface PreparedLeg {
 }
 
 export function clientId(exchange: ExchangeId, market: MultiExchangeOrder['market']): string {
+  // Some SDKs rewrite or log IDs without their own prefix. Persist the actual wire ID.
+  if (exchange === 'coinbase') return new Coinbase().generateNewOrderId();
+  if (exchange === 'htx' && market === 'spot') return new HtxSpot().generateNewOrderID();
   if (exchange === 'hyperliquid') return '0x' + randomBytes(16).toString('hex');
   if (exchange === 'htx' && market === 'perp') return String(randomInt(1, 2 ** 47));
   if (exchange === 'gate') return randomBytes(12).toString('hex');
@@ -70,7 +74,7 @@ export async function prepare(request: MultiExchangeOrder): Promise<PreparedLeg[
     try {
       leg.venueSymbol = toExchangeSymbol(exchange, symbol);
       const [rules, book] = await within(Promise.all([
-        fetchInstrumentRules(exchange, symbol, timeoutMs).catch(e => { throw new OrderError(diagnostic(e, 'Instrument rules unavailable')); }),
+        fetchInstrumentRules(exchange, symbol, timeoutMs, request).catch(e => { throw new OrderError(diagnostic(e, 'Instrument rules unavailable')); }),
         fetchTopOfBook(exchange, symbol, timeoutMs).catch(e => { throw new OrderError(diagnostic(e, 'Top of book unavailable')); }),
       ]), timeoutMs, 'Market data');
       const reference = String(side === 'buy' ? book.ask : book.bid);
@@ -88,7 +92,9 @@ export async function prepare(request: MultiExchangeOrder): Promise<PreparedLeg[
       leg.qty = String(order.quantity);
       if (type === 'market') leg.referencePrice = reference;
       if (order.price !== undefined) leg.price = String(order.price);
-      leg.notionalUsd = new D(order.quantity).mul(order.price ?? reference).toFixed();
+      // A marketable sell can execute at a higher bid than its limit. Include that value in the cap.
+      const estimate = side === 'sell' ? D.max(order.price ?? reference, reference) : order.price ?? reference;
+      leg.notionalUsd = new D(order.quantity).mul(estimate).toFixed();
       leg.sdkMethod = mapped.clientClass + '.' + mapped.method;
       return { leg, order, rules, reference };
     } catch (e) {

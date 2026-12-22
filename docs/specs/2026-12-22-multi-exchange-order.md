@@ -7,9 +7,9 @@ Preview a base-asset quantity split across Gate, KuCoin, Coinbase, Kraken, HTX a
 ## Decisions
 
 - Preserve venue order in output. Fetch public rules and executable quotes concurrently with a deadline per venue. Show unavailable products as leg errors and keep the requested settlement currency.
-- Use decimal arithmetic for allocation, directional ticks, lot sizes, contract conversion and estimated notional. Support USD, USDC and USDT quotes at an estimated 1 USD per unit.
+- Use decimal arithmetic for allocation, directional ticks, lot sizes, contract conversion and estimated notional. Support USD, USDC and USDT quotes at an estimated 1 USD per unit. Value a marketable limit sell at the higher of its limit and the current bid for pre-flight.
 - Prepare every leg before submitting any. Check credentials, mapping, per-leg and aggregate estimates and current open-order counts. Report uncertain submissions by client ID without retrying.
-- Serialize live operations on a ledger using an exclusive lock and atomic JSON replacement. Record client IDs before dispatch. Cancel confirmed ledger IDs individually and keep failed or uncertain records for reconciliation.
+- Serialize live operations on a ledger using an exclusive lock and atomic JSON replacement. Record the SDK-compatible client IDs before dispatch. Cancel confirmed ledger IDs individually and keep failed or uncertain records for reconciliation.
 - Keep CLI table and JSON output free of SDK requests and credentials. Send the Hyperliquid live disclosure to stderr.
 
 ## Acceptance criteria

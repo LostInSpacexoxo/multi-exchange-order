@@ -43,7 +43,7 @@ export function toExchangeSymbol(exchange: ExchangeId, input: SymbolInput): stri
       return perp ? xbt + quote + 'M' : base + '-' + quote;
     case 'coinbase':
       if (perp && quote !== 'USD' && quote !== 'USDC')
-        throw new OrderError('Coinbase INTX requires USD or USDC');
+        throw new OrderError('Coinbase Global Derivatives requires USD or USDC');
       return perp ? coinbasePerpetual(base) : base + '-' + quote;
     case 'kraken':
       return perp ? 'PF_' + xbt + quote : base + '/' + quote;

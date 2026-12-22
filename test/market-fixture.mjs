@@ -2,6 +2,11 @@
 import { Gate, KuSpot, KuFutures, Coinbase, CoinbaseGlobal, KrakenSpot, KrakenFutures,
   HtxSpot, HtxFutures, Hyperliquid } from '../dist/clients.js';
 
+import { Socket } from 'node:net';
+
+// A newly added SDK method must fail the test before it can contact an exchange.
+Socket.prototype.connect = function () { throw new Error('Network disabled by offline fixture'); };
+
 const book = { bids: [['100.12', '3']], asks: [['100.34', '3']] };
 const fixed = value => async () => structuredClone(value);
 Object.assign(Gate.prototype, {

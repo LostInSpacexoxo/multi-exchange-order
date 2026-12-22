@@ -3,7 +3,7 @@ import { Decimal } from 'decimal.js';
 import { parseCanonicalSymbol, toExchangeSymbol } from './symbols.js';
 import type { InstrumentRules, Numeric, UnifiedOrderRequest } from './types.js';
 
-export const D = Decimal.clone({ precision: 128, rounding: Decimal.ROUND_DOWN });
+export const D = Decimal.clone({ precision: 512, rounding: Decimal.ROUND_DOWN });
 export function positive(value: unknown, label: string): Decimal {
   if (
     (typeof value !== 'number' && typeof value !== 'string') ||
@@ -31,7 +31,8 @@ export function roundPrice(price: Numeric, rules: InstrumentRules, side: 'buy' |
 export function roundQuantity(qty: Numeric, rules: InstrumentRules): string {
   const step = positive(rules.stepSize, 'stepSize');
   const result = positive(qty, 'quantity').div(step).floor().mul(step);
-  if (!result.gt(0) || result.lt(rules.minQuantity ?? 0)) throw new OrderError('Below minimum quantity');
+  const minimum = D.max(step, rules.minQuantity ?? 0);
+  if (result.lt(minimum)) throw new OrderError(`Rounded quantity ${result.toFixed()} is below minimum quantity ${minimum.toFixed()}`);
   return result.toFixed();
 }
 export function roundOrderToInstrument(
@@ -49,13 +50,10 @@ export function roundOrderToInstrument(
     throw new OrderError('Instrument rules mismatch');
   const quantity = roundQuantity(order.quantity, rules);
   const price = order.price === undefined ? undefined : roundPrice(order.price, rules, order.side);
-  if (
-    rules.minNotional &&
-    positive(price ?? referencePrice, 'reference price')
-      .mul(quantity)
-      .lt(rules.minNotional)
-  ) {
-    throw new OrderError('Below minimum notional');
+  if (rules.minNotional !== undefined) {
+    const value = positive(price ?? referencePrice, 'reference price').mul(quantity);
+    if (value.lt(rules.minNotional))
+      throw new OrderError(`Rounded notional ${value.toFixed()} is below minimum notional ${rules.minNotional}`);
   }
   return { ...order, quantity, ...(price === undefined ? {} : { price }) };
 }

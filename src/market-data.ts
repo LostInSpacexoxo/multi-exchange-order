@@ -13,7 +13,7 @@ import {
 } from './clients.js';
 import { D, positive } from './rounding.js';
 import { coinbasePerpetual, parseCanonicalSymbol, toExchangeSymbol } from './symbols.js';
-import type { ExchangeId, InstrumentRules, SymbolInput, TopOfBook } from './types.js';
+import type { ExchangeId, InstrumentRules, MultiExchangeOrder, SymbolInput, TopOfBook } from './types.js';
 
 function instrument(exchange: ExchangeId, input: SymbolInput) {
   const symbol = parseCanonicalSymbol(input);
@@ -34,14 +34,15 @@ function required<T>(row: T | undefined): T {
   if (!row) throw new OrderError('Instrument missing in public response');
   return row;
 }
-const number = (v: unknown) => positive(v, 'instrument value').toFixed();
+const decimal = (v: unknown) => positive(v, 'instrument value').toFixed();
 function minima(quantity?: string | number, notional?: string | number) {
   return {
-    ...(quantity == null || Number(quantity) === 0 ? {} : { minQuantity: number(quantity) }),
-    ...(notional == null || Number(notional) === 0 ? {} : { minNotional: number(notional) }),
+    ...(quantity == null || Number(quantity) === 0 ? {} : { minQuantity: decimal(quantity) }),
+    ...(notional == null || Number(notional) === 0 ? {} : { minNotional: decimal(notional) }),
   };
 }
-async function lookup(i: Instrument, timeout: { timeout: number }) {
+type OrderKind = Pick<MultiExchangeOrder, 'side' | 'type' | 'tif'>;
+async function lookup(i: Instrument, timeout: { timeout: number }, order: OrderKind) {
   const { exchange, exchangeSymbol: symbol, market } = i;
   const spot = market === 'spot';
   switch (exchange) {
@@ -49,6 +50,8 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
       const client = new Gate({}, timeout);
       if (spot) {
         const r = await client.getSpotCurrencyPair({ currency_pair: symbol });
+        if (r.trade_status && r.trade_status !== 'tradable' && r.trade_status !== (order.side === 'buy' ? 'buyable' : 'sellable'))
+          throw new OrderError('Instrument does not accept this side');
         return {
           tickSize: increment(r.precision),
           stepSize: increment(r.amount_precision),
@@ -56,11 +59,12 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
         };
       }
       const r = await client.getFuturesContract({ settle: gateSettlement(i.symbol.quote), contract: symbol });
+      if (r.in_delisting) throw new OrderError('Contract is delisting');
       if (r.type === 'inverse') throw new OrderError('Inverse contract');
-      const contractSize = number(r.quanto_multiplier);
+      const contractSize = decimal(r.quanto_multiplier);
       const stepSize = new D(contractSize).mul(r.enable_decimal ? required(r.order_size_min) : 1).toFixed();
       return {
-        tickSize: number(r.order_price_round),
+        tickSize: decimal(r.order_price_round),
         stepSize,
         contractSize,
         minQuantity: new D(contractSize).mul(required(r.order_size_min)).toFixed(),
@@ -69,18 +73,19 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
     case 'kucoin': {
       if (spot) {
         const { data: r } = await new KuSpot({}, timeout).getSymbol({ symbol });
+        if (r.enableTrading === false) throw new OrderError('Trading disabled');
         return {
-          tickSize: number(r.priceIncrement),
-          stepSize: number(r.baseIncrement),
+          tickSize: decimal(r.priceIncrement),
+          stepSize: decimal(r.baseIncrement),
           ...minima(r.baseMinSize, r.minFunds),
         };
       }
       const { data: r } = await new KuFutures({}, timeout).getSymbol({ symbol });
       if (r.isInverse) throw new OrderError('Inverse contract');
       return {
-        tickSize: number(r.tickSize),
-        stepSize: new D(number(r.multiplier)).mul(number(r.lotSize)).toFixed(),
-        contractSize: number(r.multiplier),
+        tickSize: decimal(r.tickSize),
+        stepSize: new D(decimal(r.multiplier)).mul(decimal(r.lotSize)).toFixed(),
+        contractSize: decimal(r.multiplier),
       };
     }
     case 'coinbase': {
@@ -88,18 +93,22 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
         const r = await new CoinbaseGlobal({}, timeout).getInstrument({
           instrument_name: coinbasePerpetual(i.symbol.base),
         });
+        if (r.is_active === false) throw new OrderError('Trading disabled');
         if (r.tick_size_steps && (!Array.isArray(r.tick_size_steps) || r.tick_size_steps.length))
           throw new OrderError('Tiered Coinbase ticks are unsupported');
         return {
-          tickSize: number(r.tick_size),
-          stepSize: number(r.contract_size),
-          minQuantity: number(r.min_trade_amount),
+          tickSize: decimal(r.tick_size),
+          stepSize: decimal(r.contract_size),
+          minQuantity: decimal(r.min_trade_amount),
         };
       }
       const r = await new Coinbase({}, timeout).getPublicProduct({ product_id: symbol });
+      if (r.is_disabled || r.trading_disabled || r.cancel_only || r.auction_mode) throw new OrderError('Continuous trading unavailable');
+      if (r.limit_only && order.type === 'market') throw new OrderError('Product requires a limit order');
+      if (r.post_only && order.tif !== 'POST_ONLY') throw new OrderError('Product requires POST_ONLY');
       return {
-        tickSize: number(r.price_increment || r.quote_increment),
-        stepSize: number(r.base_increment),
+        tickSize: decimal(r.price_increment || r.quote_increment),
+        stepSize: decimal(r.base_increment),
         ...minima(r.base_min_size, r.quote_min_size),
       };
     }
@@ -108,16 +117,18 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
         const { result } = await new KrakenSpot({}, timeout).getAssetPairs({ pair: symbol });
         const r = required(Object.values(result)[0]);
         return {
-          tickSize: r.tick_size ? number(r.tick_size) : increment(r.pair_decimals),
+          tickSize: r.tick_size ? decimal(r.tick_size) : increment(r.pair_decimals),
           stepSize: increment(r.lot_decimals),
           ...minima(r.ordermin, r.costmin),
         };
       }
       const { instruments } = await new KrakenFutures({}, timeout).getInstruments();
       const r = required(instruments.find((x) => x.symbol.toUpperCase() === symbol));
-      const contractSize = number(r.contractSize);
+      if (r.tradeable === false || r.type === 'futures_inverse') throw new OrderError('Tradable linear contract required');
+      if (r.postOnly && order.tif !== 'POST_ONLY') throw new OrderError('Contract requires POST_ONLY');
+      const contractSize = decimal(r.contractSize);
       return {
-        tickSize: number(r.tickSize),
+        tickSize: decimal(r.tickSize),
         stepSize: new D(contractSize).mul(increment(r.contractValueTradePrecision)).toFixed(),
         contractSize,
       };
@@ -126,14 +137,16 @@ async function lookup(i: Instrument, timeout: { timeout: number }) {
       if (spot) {
         const { data } = await new HtxSpot({}, timeout).getMarketSymbolsSettings({ symbols: symbol });
         const r = required(data.find((x) => x.symbol === symbol));
-        return { tickSize: increment(r.pp), stepSize: increment(r.ap), ...minima(undefined, r.minov) };
+        if (r.state && r.state !== 'online') throw new OrderError('Instrument is offline');
+        const min = order.type === 'limit' ? r.lominoa : order.side === 'sell' ? r.smminoa : undefined;
+        return { tickSize: increment(r.pp), stepSize: increment(r.ap), ...minima(min ?? r.minoa, r.minov) };
       }
       const { data } = await new HtxFutures({}, timeout).getLinearSwapContractInfo({ contract_code: symbol });
       const r = required(data.find((x) => x.contract_code === symbol));
       return {
-        tickSize: number(r.price_tick),
-        stepSize: number(r.contract_size),
-        contractSize: number(r.contract_size),
+        tickSize: decimal(r.price_tick),
+        stepSize: decimal(r.contract_size),
+        contractSize: decimal(r.contract_size),
       };
     }
     case 'hyperliquid': {
@@ -165,9 +178,10 @@ export async function fetchInstrumentRules(
   exchange: ExchangeId,
   symbol: SymbolInput,
   timeoutMs: number,
+  order: OrderKind,
 ): Promise<InstrumentRules> {
   const i = instrument(exchange, symbol);
-  const rules = await lookup(i, { timeout: timeoutMs });
+  const rules = await lookup(i, { timeout: timeoutMs }, order);
   return {
     ...i,
     ...rules,

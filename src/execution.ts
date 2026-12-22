@@ -33,7 +33,13 @@ export async function executeMultiExchangeOrder(input: MultiExchangeOrder, optio
       leg.error = `Estimated USD ${leg.notionalUsd} exceeds --max-notional-usd ${perLeg.toFixed()}`;
     }
   }
-  if (total.gt(combined)) block(legs, `Estimated total USD ${total.toFixed()} exceeds --max-total-notional-usd ${combined.toFixed()}`);
+  if (total.gt(combined)) {
+    const reason = `Estimated total USD ${total.toFixed()} exceeds --max-total-notional-usd ${combined.toFixed()}`;
+    for (const leg of legs) {
+      if (leg.error) leg.error += '. ' + reason;
+    }
+    block(legs, reason);
+  }
   if (legs.some(l => l.status !== 'preview')) {
     block(legs, 'Batch failed pre-flight');
     return result;

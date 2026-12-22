@@ -50,7 +50,7 @@ function accepted(condition: unknown): asserts condition {
 }
 function id(value: unknown): string {
   accepted(
-    (typeof value === 'string' && /^[a-zA-Z0-9_-]+$/.test(value)) ||
+    (typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) ||
       (typeof value === 'number' && Number.isSafeInteger(value) && value > 0),
   );
   return String(value);
@@ -65,6 +65,10 @@ function listLength(rows: unknown): number {
 }
 export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: number): OrderTransport {
   const network = { timeout };
+  const deadline = Date.now() + timeout;
+  function checkDeadline() {
+    if (Date.now() >= deadline) throw new OrderError('Open-order check timed out after ' + timeout + ' ms');
+  }
   switch (m.exchange) {
     case 'gate': {
       const c = new Gate(keys, network);
@@ -81,11 +85,16 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
       const settle = m.payload.settle;
       return {
         async countOpenOrders(cap) {
-          const limit = Math.min(cap, 100);
-          const orders = await c.getFuturesOrders({ settle, status: 'open', limit });
-          const length = listLength(orders);
-          if (length === limit && limit < cap) throw new OrderError('Open orders fill the query limit; unable to verify max-open-orders');
-          return length;
+          let total = 0;
+          while (total < cap) {
+            checkDeadline();
+            const limit = Math.min(cap - total, 100);
+            const orders = await c.getFuturesOrders({ settle, status: 'open', limit, offset: total });
+            const n = listLength(orders);
+            total += n;
+            if (n < limit) break;
+          }
+          return total;
         },
         async submit() {
           return id((await c.submitFuturesOrder(m.payload)).id);
@@ -101,6 +110,7 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
             let total = 0;
             accepted(Array.isArray(data.symbols));
             for (const symbol of data.symbols) {
+              checkDeadline();
               total += count((await c.getHFActiveOrdersPaginated({ symbol, pageSize: 1 })).data.totalNum);
               if (total >= cap) break;
             }
@@ -117,6 +127,7 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
           let total = 0;
           for (const side of ['buy', 'sell'] as const) {
             for (const type of ['limit', 'market', 'limit_stop', 'market_stop'] as const) {
+              checkDeadline();
               total += count(
                 (await c.getOrders({ status: 'active', type, side, pageSize: 1 })).data.totalNum,
               );
@@ -139,7 +150,7 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
           },
           async submit() {
             const { order } = await c[m.method](m.payload);
-            accepted(order.order_state !== 'rejected');
+            accepted(['open', 'filled', 'cancelled'].includes(order.order_state));
             return id(order.order_id);
           },
         };
@@ -147,18 +158,28 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
       const c = new Coinbase(keys, network);
       return {
         async countOpenOrders(cap) {
-          const page = await c.getOrders({
-            order_status: ['OPEN', 'PENDING', 'QUEUED', 'CANCEL_QUEUED'],
-            limit: Math.min(cap, 100),
-          });
-          accepted(typeof page.has_next === 'boolean');
-          const n = listLength(page.orders);
-          if (page.has_next && n < cap) throw new OrderError('Additional open orders; unable to verify max-open-orders');
-          return n;
+          let total = 0;
+          let cursor: string | undefined;
+          const seen = new Set<string>();
+          do {
+            checkDeadline();
+            const page = await c.getOrders({
+              order_status: ['OPEN', 'PENDING', 'QUEUED', 'CANCEL_QUEUED'],
+              limit: Math.min(cap - total, 100),
+              ...(cursor && { cursor }),
+            });
+            accepted(typeof page.has_next === 'boolean');
+            total += listLength(page.orders);
+            if (!page.has_next || total >= cap) break;
+            cursor = page.cursor;
+            accepted(cursor && !seen.has(cursor));
+            seen.add(cursor);
+          } while (total < cap);
+          return total;
         },
         async submit() {
           const r = await c.submitOrder(m.payload);
-          accepted(r.success);
+          accepted(r.success === true);
           return id(r.success_response?.order_id);
         },
       };
@@ -195,10 +216,22 @@ export function sdkTransport(m: MappedSdkOrder, keys: Credentials, timeout: numb
         return {
           async countOpenOrders(cap) {
             const size = Math.min(cap, 500);
-            const { data } = await c.getOpenOrders({ 'account-id': String(m.payload['account-id']), size });
-            const length = listLength(data);
-            if (length === size && size < cap) throw new OrderError('Open orders fill the query limit; unable to verify max-open-orders');
-            return length;
+            const seen = new Set<string>();
+            let from: string | undefined;
+            while (seen.size < cap) {
+              checkDeadline();
+              const { data } = await c.getOpenOrders({
+                'account-id': String(m.payload['account-id']), size, direct: 'next', ...(from && { from }),
+              });
+              const length = listLength(data);
+              if (!from && (length < size || length >= cap)) return length;
+              for (const row of data) seen.add(id(row.id));
+              if (length < size || seen.size >= cap) break;
+              const next = id(data[length - 1]!.id);
+              accepted(next !== from);
+              from = next;
+            }
+            return seen.size;
           },
           async submit() {
             return id((await c.submitOrder(m.payload)).data);
@@ -258,7 +291,7 @@ export async function cancelRecorded(record: TrackedOrder, orderId: string): Pro
     case 'coinbase':
       if (spot) {
         const { results } = await new Coinbase(keys, network).cancelOrders({ order_ids: [orderId] });
-        accepted(results[0]?.success && results[0].order_id === orderId);
+        accepted(results[0]?.success === true && results[0].order_id === orderId);
       } else accepted((await new CoinbaseGlobal(keys, network).cancelOrder({ order_id: orderId })).order_state === 'cancelled');
       break;
     case 'kraken':

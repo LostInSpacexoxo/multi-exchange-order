@@ -64,3 +64,10 @@ test('isolates a timed-out venue', async t => {
   assert.match(legs[0].error, /timed out after 20 ms/);
   assert.equal(legs[1].status, 'preview');
 });
+
+test('venue restrictions are reported in pre-flight', async t => {
+  t.mock.method(Gate.prototype, 'getSpotCurrencyPair', async () => ({ precision: 2, amount_precision: 3, trade_status: 'sellable' }));
+  const { legs } = await planMultiExchangeOrder({ ...order, exchanges: ['gate', 'hyperliquid'], tif: 'FOK' });
+  assert.match(legs[0].error, /does not accept this side/);
+  assert.match(legs[1].error, /does not support FOK/);
+});
